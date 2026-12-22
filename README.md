@@ -6,7 +6,7 @@ Links longos são difíceis de ditar, projetar e digitar, e não dizem quantas p
 
 **Aplicação na nuvem:** https://encurtador-e8lj.onrender.com
 
-No plano gratuito o serviço dorme após 15 minutos sem acesso, e o primeiro pedido pode levar cerca de 1 minuto. Criar e listar links exige a senha de administrador; abrir um link curto e ver o Painel não.
+No plano gratuito o serviço dorme após 15 minutos sem acesso, e o primeiro pedido pode levar cerca de 1 minuto. Sem senha, o site abre no **modo visitante**: cada pessoa cria até 5 links, que ficam guardados só no próprio navegador e expiram em 24 horas. Quem abre um link de visitante vê o endereço de destino antes de continuar. Com a senha de administrador, é possível ver e apagar todos os links e criar links que não expiram.
 
 **Mapa de Arquitetura:** [MAPA_ARQUITETURA.md](MAPA_ARQUITETURA.md)
 
@@ -26,7 +26,7 @@ docker build -t encurtador .
 docker run -d --name encurtador -p 3000:3000 -v encurtador-dados:/data -e ADMIN_TOKEN=teste123 encurtador
 ```
 
-Abra http://localhost:3000 e entre com a senha `teste123`. Para parar e remover:
+Abra http://localhost:3000 para usar o modo visitante, ou clique em **Entrar como administrador** e use a senha `teste123`. Para parar e remover:
 
 ```
 docker rm -f encurtador

@@ -4,17 +4,40 @@ interface Link {
   codigo: string;
   url: string;
   cliques: number;
+  visitante: boolean;
+  expira_em: string | null;
 }
 
 const CHAVE = "senha";
+const CHAVE_VISITANTE = "visitante";
+
+// Identificação do visitante: fica guardada só neste navegador.
+function identificacaoDoVisitante() {
+  let id = localStorage.getItem(CHAVE_VISITANTE);
+  if (!id) {
+    // randomUUID só existe em HTTPS ou localhost; fora disso, 16 bytes aleatórios.
+    id = crypto.randomUUID?.() ??
+      Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem(CHAVE_VISITANTE, id);
+  }
+  return id;
+}
+
+function expira(link: Link) {
+  if (!link.expira_em) return "Não expira";
+  const minutos = Math.max(0, Math.round((Date.parse(link.expira_em) - Date.now()) / 60_000));
+  return minutos >= 60 ? `em ${Math.round(minutos / 60)} h` : `em ${minutos} min`;
+}
 
 export function Links() {
   const [senha, setSenha] = useState(sessionStorage.getItem(CHAVE) ?? "");
+  const [visitante] = useState(identificacaoDoVisitante);
   const [campoSenha, setCampoSenha] = useState("");
   const [url, setUrl] = useState("");
   const [links, setLinks] = useState<Link[]>([]);
   const [aviso, setAviso] = useState("");
   const [copiado, setCopiado] = useState("");
+  const admin = senha !== "";
 
   const sair = useCallback(() => {
     sessionStorage.removeItem(CHAVE);
@@ -28,12 +51,15 @@ export function Links() {
       try {
         const resposta = await fetch(caminho, {
           ...opcoes,
-          headers: { "Content-Type": "application/json", "x-admin-token": senha },
+          headers: {
+            "Content-Type": "application/json",
+            ...(admin ? { "x-admin-token": senha } : { "x-visitante": visitante }),
+          },
         });
         if (!resposta.ok) {
           const corpo = await resposta.json().catch(() => ({}));
           setAviso(corpo.erro ?? "Algo deu errado.");
-          if (resposta.status === 401) sair();
+          if (resposta.status === 401 && admin) sair();
           return null;
         }
         return resposta;
@@ -42,7 +68,7 @@ export function Links() {
         return null;
       }
     },
-    [senha, sair],
+    [admin, senha, visitante, sair],
   );
 
   const carregar = useCallback(async () => {
@@ -51,16 +77,16 @@ export function Links() {
   }, [chamar]);
 
   useEffect(() => {
-    if (!senha) return;
     carregar();
     // Atualiza a contagem de cliques sozinho.
     const intervalo = setInterval(carregar, 5000);
     return () => clearInterval(intervalo);
-  }, [senha, carregar]);
+  }, [carregar]);
 
   function entrar(evento: FormEvent) {
     evento.preventDefault();
     setAviso("");
+    setLinks([]);
     sessionStorage.setItem(CHAVE, campoSenha);
     setSenha(campoSenha);
     setCampoSenha("");
@@ -93,24 +119,17 @@ export function Links() {
     }
   }
 
-  if (!senha) {
-    return (
-      <section>
-        <form onSubmit={entrar}>
-          <label htmlFor="senha">Senha de administrador</label>
-          <div className="linha">
-            <input id="senha" type="password" required value={campoSenha}
-              onChange={(e) => setCampoSenha(e.target.value)} />
-            <button type="submit">Entrar</button>
-          </div>
-        </form>
-        <p role="alert" className="aviso">{aviso}</p>
-      </section>
-    );
-  }
-
   return (
     <section>
+      {admin ? (
+        <p className="modo">Você entrou como <strong>administrador</strong> e vê os links de todos.</p>
+      ) : (
+        <p className="modo">
+          <strong>Modo visitante:</strong> crie até 5 links para testar. Eles ficam guardados só neste
+          navegador e expiram em 24 horas. Quem abrir um link seu verá o endereço de destino antes de continuar.
+        </p>
+      )}
+
       <form onSubmit={encurtar}>
         <label htmlFor="url">Cole o link que você quer encurtar</label>
         <div className="linha">
@@ -121,14 +140,17 @@ export function Links() {
       </form>
       <p role="alert" className="aviso">{aviso}</p>
 
-      <h2>Seus links</h2>
+      <h2>{admin ? "Todos os links" : "Seus links"}</h2>
       {links.length === 0 ? (
         <p>Nenhum link ainda.</p>
       ) : (
         <div className="rolagem">
           <table>
             <thead>
-              <tr><th>Link curto</th><th>Destino</th><th className="numero">Cliques</th><th>Ações</th></tr>
+              <tr>
+                <th>Link curto</th><th>Destino</th><th className="numero">Cliques</th>
+                <th>Expira</th><th>Ações</th>
+              </tr>
             </thead>
             <tbody>
               {links.map((link) => (
@@ -136,6 +158,10 @@ export function Links() {
                   <td><a href={`/${link.codigo}`} target="_blank" rel="noreferrer">/{link.codigo}</a></td>
                   <td className="destino" title={link.url}>{link.url}</td>
                   <td className="numero">{link.cliques.toLocaleString("pt-BR")}</td>
+                  <td className="expira">
+                    {expira(link)}
+                    {admin && link.visitante && <span className="etiqueta">visitante</span>}
+                  </td>
                   <td className="acoes">
                     <button onClick={() => copiar(link.codigo)}>
                       {copiado === link.codigo ? "Copiado" : "Copiar"}
@@ -148,7 +174,22 @@ export function Links() {
           </table>
         </div>
       )}
-      <p><button onClick={sair}>Sair</button></p>
+
+      {admin ? (
+        <p><button onClick={sair}>Sair do modo administrador</button></p>
+      ) : (
+        <details className="entrar">
+          <summary>Entrar como administrador</summary>
+          <form onSubmit={entrar}>
+            <label htmlFor="senha">Senha de administrador</label>
+            <div className="linha">
+              <input id="senha" type="password" required value={campoSenha}
+                onChange={(e) => setCampoSenha(e.target.value)} />
+              <button type="submit">Entrar</button>
+            </div>
+          </form>
+        </details>
+      )}
     </section>
   );
 }

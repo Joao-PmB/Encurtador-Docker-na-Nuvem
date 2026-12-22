@@ -22,6 +22,11 @@ tbody th { font-weight: normal; }
 .numero { text-align: right; font-variant-numeric: tabular-nums; }
 .destino { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acoes { white-space: nowrap; }
+.expira { white-space: nowrap; font-size: 14px; }
+.etiqueta { display: inline-block; margin-left: 6px; padding: 0 6px; font-size: 12px; background: #eef3fa; border: 1px solid #b9cbe3; border-radius: 3px; }
+.modo { padding: 8px 12px; background: #f6f8fb; border-left: 3px solid #1f5fa8; }
+.entrar { margin-top: 32px; }
+.entrar summary { cursor: pointer; color: #1f5fa8; margin-bottom: 8px; }
 .acoes button { margin-right: 4px; font-size: 14px; padding: 4px 8px; }
 figure { margin: 0 0 16px; }
 figcaption { font-weight: bold; margin-bottom: 4px; }

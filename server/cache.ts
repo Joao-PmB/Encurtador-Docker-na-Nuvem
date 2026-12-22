@@ -1,10 +1,10 @@
 // Cache em memória RAM com limite de itens.
 // O Map guarda a ordem de inserção: o primeiro item é o usado há mais tempo (LRU).
-export class Cache {
-  private itens = new Map<string, string>();
+export class Cache<T> {
+  private itens = new Map<string, T>();
   constructor(private limite: number) {}
 
-  buscar(codigo: string): string | undefined {
+  buscar(codigo: string): T | undefined {
     const url = this.itens.get(codigo);
     if (url !== undefined) {
       this.itens.delete(codigo);
@@ -13,7 +13,7 @@ export class Cache {
     return url;
   }
 
-  guardar(codigo: string, url: string) {
+  guardar(codigo: string, url: T) {
     this.itens.delete(codigo);
     if (this.itens.size >= this.limite) {
       const maisAntigo = this.itens.keys().next().value;

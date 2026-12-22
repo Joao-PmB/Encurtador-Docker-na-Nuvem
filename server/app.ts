@@ -1,7 +1,7 @@
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { abrirBanco } from "./banco.js";
+import { abrirBanco, type Destino } from "./banco.js";
 import { Cache } from "./cache.js";
 import { Metricas } from "./metricas.js";
 
@@ -10,7 +10,24 @@ export interface Config {
   caminhoBanco: string;
   pastaCliente?: string;
   limitePorMinuto?: number;
+  visitante?: Partial<LimitesVisitante>;
 }
+
+// Modo visitante: quem não tem a senha cria links próprios, poucos e temporários.
+export interface LimitesVisitante {
+  linksPorVisitante: number; // links ativos de cada visitante
+  linksDeVisitantes: number; // links ativos de todos os visitantes somados
+  criacoesPorMinuto: number; // links criados por todos os visitantes, por minuto
+  validadeMs: number; // tempo até o link expirar
+}
+const LIMITES_VISITANTE: LimitesVisitante = {
+  linksPorVisitante: 5,
+  linksDeVisitantes: 200,
+  criacoesPorMinuto: 30,
+  validadeMs: 24 * 60 * 60 * 1000,
+};
+// Identificação gerada no navegador do visitante (ex.: crypto.randomUUID()).
+const FORMATO_VISITANTE = /^[A-Za-z0-9-]{16,64}$/;
 
 const MAX_LINKS = 1000;
 const MAX_CACHE = 500;
@@ -40,9 +57,44 @@ function validarUrl(texto: unknown, hostDoSite: string | undefined): string | nu
   return url.href;
 }
 
+const escapar = (texto: string) =>
+  texto.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// Links de visitante não redirecionam direto: mostram antes o endereço de destino,
+// para ninguém ser levado a um site sem saber (ex.: golpe usando o nosso endereço).
+function paginaDeAviso(url: string) {
+  const destino = escapar(url);
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Você está saindo do encurtador</title>
+<style>
+body { margin: 0; color: #222; font: 16px/1.5 Arial, Helvetica, sans-serif; }
+main { max-width: 640px; margin: 0 auto; padding: 32px 16px; }
+h1 { font-size: 22px; }
+.destino { padding: 12px; background: #f2f2f2; border: 1px solid #ccc; border-radius: 3px; overflow-wrap: anywhere; }
+a.botao { display: inline-block; margin-top: 16px; padding: 8px 16px; color: #fff; background: #1f5fa8; border-radius: 3px; text-decoration: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Você está saindo do encurtador</h1>
+<p>Este link foi criado por um visitante. Confira o endereço antes de continuar:</p>
+<p class="destino">${destino}</p>
+<a class="botao" href="${destino}" rel="noreferrer nofollow">Continuar para o site</a>
+</main>
+</body>
+</html>
+`;
+}
+
 export function criarApp(config: Config) {
   const banco = abrirBanco(config.caminhoBanco);
-  const cache = new Cache(MAX_CACHE);
+  const cache = new Cache<Destino>(MAX_CACHE);
+  const limites = { ...LIMITES_VISITANTE, ...config.visitante };
   const metricas = new Metricas();
   const pendentes = new Map<string, number>(); // cliques ainda não gravados
   const paineis = new Set<Response>(); // navegadores com o painel aberto
@@ -70,61 +122,102 @@ export function criarApp(config: Config) {
     const pedido = req.get("x-cache");
     const desligar = pedido !== undefined && senhaCorreta(req.get("x-admin-token")) && pedido === "off";
 
-    let url: string | undefined;
+    let destino: Destino | undefined;
     if (desligar) {
-      url = banco.buscarUrl(codigo);
+      destino = banco.buscar(codigo);
     } else {
-      url = cache.buscar(codigo);
-      if (url !== undefined) {
+      destino = cache.buscar(codigo);
+      if (destino !== undefined) {
         metricas.acertos++;
       } else {
-        url = banco.buscarUrl(codigo);
-        if (url !== undefined) {
+        destino = banco.buscar(codigo);
+        if (destino !== undefined) {
           metricas.falhas++;
-          cache.guardar(codigo, url);
+          cache.guardar(codigo, destino);
         }
       }
     }
 
-    if (url === undefined) {
+    // Link de visitante vencido: some na hora, mesmo antes da limpeza periódica.
+    if (destino?.expiraEm && destino.expiraEm <= new Date().toISOString()) {
+      cache.remover(codigo);
+      pendentes.delete(codigo);
+      banco.apagar(codigo);
+      destino = undefined;
+    }
+
+    if (destino === undefined) {
       res.status(404).type("text/plain").send("Link não encontrado.");
       return;
     }
     if (desligar) metricas.semCache++;
     if (req.method === "GET") pendentes.set(codigo, (pendentes.get(codigo) ?? 0) + 1);
 
-    // 302 e no-store: o navegador sempre volta aqui, então todo clique é contado.
+    // no-store: o navegador sempre volta aqui, então todo clique é contado.
     res.set("Cache-Control", "no-store");
-    res.redirect(302, url);
+    if (destino.visitante) {
+      res.set({
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "Referrer-Policy": "no-referrer",
+        "X-Robots-Tag": "noindex",
+      });
+      res.type("html").send(paginaDeAviso(destino.url));
+    } else {
+      res.redirect(302, destino.url);
+    }
     metricas.registrar(performance.now() - inicio);
   });
 
-  // Limite de chamadas por minuto, por endereço. Vem antes da senha para dificultar adivinhação.
+  // Limite de chamadas por minuto. Vem antes da senha para dificultar adivinhação.
+  // Quem manda a senha conta pelo endereço; o visitante, pela própria identificação,
+  // para visitantes atrás do mesmo proxy não dividirem o limite.
   const limite = config.limitePorMinuto ?? 120;
   const chamadas = new Map<string, number>();
-  const zerarLimite = setInterval(() => chamadas.clear(), 60_000);
+  let criacoesDeVisitantes = 0;
+  const zerarLimite = setInterval(() => {
+    chamadas.clear();
+    criacoesDeVisitantes = 0;
+  }, 60_000);
   const limitar = (req: Request, res: Response, next: NextFunction) => {
-    const ip = req.ip ?? "desconhecido";
-    const total = (chamadas.get(ip) ?? 0) + 1;
-    chamadas.set(ip, total);
+    const visitante = req.get("x-visitante");
+    const chave = req.get("x-admin-token") === undefined && visitante !== undefined
+      ? `visitante:${visitante}`
+      : `ip:${req.ip ?? "desconhecido"}`;
+    const total = (chamadas.get(chave) ?? 0) + 1;
+    chamadas.set(chave, total);
     if (total > limite) {
       res.status(429).json({ erro: "Muitas tentativas. Aguarde um minuto." });
       return;
     }
     next();
   };
-  const exigirSenha = (req: Request, res: Response, next: NextFunction) => {
-    if (!senhaCorreta(req.get("x-admin-token"))) {
-      res.status(401).json({ erro: "Senha incorreta." });
+
+  // Com a senha: administrador (dono = null). Sem a senha: visitante identificado.
+  const identificar = (req: Request, res: Response, next: NextFunction) => {
+    const senha = req.get("x-admin-token");
+    if (senha !== undefined) {
+      if (!senhaCorreta(senha)) {
+        res.status(401).json({ erro: "Senha incorreta." });
+        return;
+      }
+      res.locals.dono = null;
+      return next();
+    }
+    const visitante = req.get("x-visitante");
+    if (visitante === undefined || !FORMATO_VISITANTE.test(visitante)) {
+      res.status(401).json({ erro: "Entre com a senha ou use o modo visitante." });
       return;
     }
+    res.locals.dono = visitante;
     next();
   };
 
-  app.use("/api/links", limitar, exigirSenha, express.json({ limit: "10kb" }));
+  app.use("/api/links", limitar, identificar, express.json({ limit: "10kb" }));
 
   app.get("/api/links", (_req, res) => {
-    const links = banco.listar().map((link) => ({
+    const dono: string | null = res.locals.dono;
+    const agora = new Date().toISOString();
+    const links = (dono === null ? banco.listar(agora) : banco.listarDoDono(dono, agora)).map((link) => ({
       ...link,
       cliques: link.cliques + (pendentes.get(link.codigo) ?? 0),
     }));
@@ -132,6 +225,7 @@ export function criarApp(config: Config) {
   });
 
   app.post("/api/links", (req, res) => {
+    const dono: string | null = res.locals.dono;
     const url = validarUrl(req.body?.url, req.get("host"));
     if (!url) {
       res.status(400).json({ erro: "Endereço inválido. Use um link que comece com http:// ou https://." });
@@ -141,18 +235,43 @@ export function criarApp(config: Config) {
       res.status(409).json({ erro: "Limite de links atingido. Apague algum." });
       return;
     }
+    let expiraEm: string | null = null;
+    if (dono !== null) {
+      const agora = new Date();
+      const iso = agora.toISOString();
+      if (banco.contarDoDono(dono, iso) >= limites.linksPorVisitante) {
+        res.status(409).json({ erro: `Cada visitante pode ter até ${limites.linksPorVisitante} links. Apague algum.` });
+        return;
+      }
+      if (banco.contarDeVisitantes(iso) >= limites.linksDeVisitantes) {
+        res.status(409).json({ erro: "O modo visitante está cheio agora. Tente mais tarde." });
+        return;
+      }
+      if (criacoesDeVisitantes >= limites.criacoesPorMinuto) {
+        res.status(429).json({ erro: "Muitos links criados agora. Aguarde um minuto." });
+        return;
+      }
+      criacoesDeVisitantes++;
+      expiraEm = new Date(agora.getTime() + limites.validadeMs).toISOString();
+    }
     let codigo = gerarCodigo();
-    while (banco.buscarUrl(codigo) !== undefined) codigo = gerarCodigo();
-    banco.inserir(codigo, url);
-    res.status(201).json({ codigo, url });
+    while (banco.buscar(codigo) !== undefined) codigo = gerarCodigo();
+    banco.inserir(codigo, url, dono, expiraEm);
+    res.status(201).json({ codigo, url, expira_em: expiraEm });
   });
 
   app.delete("/api/links/:codigo", (req, res) => {
+    const dono: string | null = res.locals.dono;
     const { codigo } = req.params;
-    cache.remover(codigo);
-    pendentes.delete(codigo);
-    if (banco.apagar(codigo)) res.status(204).end();
-    else res.status(404).json({ erro: "Link não encontrado." });
+    // O visitante só apaga os próprios links; os dos outros parecem não existir.
+    const apagou = dono === null ? banco.apagar(codigo) : banco.apagarDoDono(codigo, dono);
+    if (apagou) {
+      cache.remover(codigo);
+      pendentes.delete(codigo);
+      res.status(204).end();
+    } else {
+      res.status(404).json({ erro: "Link não encontrado." });
+    }
   });
 
   // Painel em tempo real (SSE): a conexão fica aberta e o servidor envia os números.
@@ -199,6 +318,21 @@ export function criarApp(config: Config) {
     }
   }, 2000);
 
+  // Apaga os links de visitante vencidos (do banco e do cache).
+  const limparExpirados = () => {
+    for (const codigo of banco.apagarExpirados(new Date().toISOString())) {
+      cache.remover(codigo);
+      pendentes.delete(codigo);
+    }
+  };
+  const limpeza = setInterval(() => {
+    try {
+      limparExpirados();
+    } catch (erro) {
+      console.error("Falha ao apagar links vencidos:", erro);
+    }
+  }, 60_000);
+
   const medicao = setInterval(() => {
     metricas.fecharSegundo();
     if (paineis.size === 0) return;
@@ -207,12 +341,12 @@ export function criarApp(config: Config) {
   }, 1000);
 
   const encerrar = () => {
-    for (const temporizador of [zerarLimite, gravacao, medicao]) clearInterval(temporizador);
+    for (const temporizador of [zerarLimite, gravacao, limpeza, medicao]) clearInterval(temporizador);
     for (const painel of paineis) painel.end();
     metricas.parar();
     gravarCliques();
     banco.fechar();
   };
 
-  return { app, encerrar };
+  return { app, encerrar, limparExpirados };
 }
